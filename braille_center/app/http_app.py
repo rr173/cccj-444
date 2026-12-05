@@ -134,6 +134,48 @@ class Handler(BaseHTTPRequestHandler):
         if len(p) == 3 and p[1] == "reissues":
             return 200, svc.reissue_basis(p[2])
 
+        # ========== 班次排产 / 领工 / 报工域 ==========
+        # 可控整数时钟与班次
+        if method == "POST" and path == "/clock/advance":
+            return 200, svc.advance_clock(body)
+        if method == "GET" and path == "/clock":
+            return 200, svc.get_clock()
+        if method == "POST" and path == "/shift":
+            return 200, svc.set_shift(body)
+
+        # 印机 / 夹具
+        if path == "/machines":
+            if method == "POST":
+                return 201, svc.register_machine(body)
+            return 200, {"machines": svc.list_machines()}
+        if len(p) == 4 and p[1] == "machines" and p[3] == "downtimes":
+            if method == "POST":
+                return 200, svc.add_downtime(p[2], body)
+        if path == "/jigs":
+            if method == "POST":
+                return 201, svc.register_jig(body)
+            return 200, {"jigs": svc.list_jigs()}
+
+        # 生产单与排程
+        if path == "/orders":
+            if method == "POST":
+                return 201, svc.intake_order(body)
+            return 200, {"orders": svc.list_orders()}
+        if method == "POST" and path == "/schedule/publish":
+            return 200, svc.publish_schedule(body)
+        if method == "GET" and path == "/schedule":
+            return 200, svc.schedule_view()
+        if method == "GET" and path == "/occupancy":
+            return 200, svc.occupancy_view()
+        if method == "GET" and path == "/assignments":
+            return 200, svc.list_assignments()
+        if len(p) == 4 and p[1] == "assignments":
+            aid, action = p[2], p[3]
+            if method == "POST" and action == "claim":
+                return 200, svc.claim_assignment(aid, body)
+            if method == "POST" and action == "report":
+                return 200, svc.report_assignment(aid, body)
+
         raise ApiError(404, "NOT_FOUND", f"无此接口: {method} {path}")
 
 
