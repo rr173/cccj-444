@@ -7,6 +7,11 @@ from datetime import datetime, timezone
 from .geometry import PaperType, feasible_offsets, verify_faces
 from .scheduling import Scheduler
 from .storage import Store, new_id
+from .traceability import PaperLedger, TraceError
+
+
+def _trace(exc: TraceError) -> ApiError:
+    return ApiError(409, exc.code, exc.message, exc.details)
 
 
 def now() -> str:
@@ -54,6 +59,7 @@ def _face_state(read_direction: str, planned_dots) -> dict:
 class BrailleService:
     def __init__(self, store: Store):
         self.store = store
+        self.ledger = PaperLedger(store)
 
     # ============ 纸型 ============
     def create_paper_type(self, d: dict) -> dict:
@@ -156,11 +162,29 @@ class BrailleService:
                 "back": _face_state(d.get("back_read_direction", "LTR"),
                                     _dots(d, "back_dots")),
                 "scrap_reason": None,
+                # 原纸来源：无来源记录的旧印张为 None，召回查询列为无法追溯
+                "paper_origin": None,
                 "history": [{"at": now(), "action": "intake"}],
                 "created_at": now(),
                 "updated_at": now(),
             }
             self.store.sheets[sid] = sheet
+            # 录入印张时可同时从某纸包取纸端领一张空白纸，纸型须相符；
+            # 领纸后来源张位与纸型随印张编号固定
+            draw_req = d.get("draw")
+            if draw_req is not None:
+                try:
+                    draw = self.ledger.draw_paper(
+                        str(draw_req["pack_id"]), sid, paper_type_id)
+                except TraceError as e:
+                    # 领纸失败需回滚尚未生效的印张
+                    self.store.sheets.pop(sid, None)
+                    raise _trace(e)
+                sheet["paper_origin"] = {
+                    "draw_id": draw["id"], "pack_id": draw["pack_id"],
+                    "position": draw["position"],
+                    "paper_type_id": draw["paper_type_id"]}
+                self._log(sheet, "draw_paper", sheet["paper_origin"])
             self.store.save()
             return sheet
 
@@ -519,7 +543,8 @@ class BrailleService:
                     and s["revision"] == revision
                     and s["paper_type_id"] == paper_type_id):
                 ok, _, _ = self.is_qualified(s)
-                if ok and s["id"] not in self._sheets_in_shipments():
+                if ok and s["id"] not in self._sheets_in_shipments() \
+                        and not self._is_held(s):
                     out.append(s)
         out.sort(key=lambda x: (x["order_no"], x["id"]))
         return out
@@ -591,6 +616,18 @@ class BrailleService:
                 raise ApiError(409, "SHEET_ALREADY_USED",
                                f"印张 {sheet_id} 已随出货单 {sh['id']} 占用，不可重用")
 
+    def _ensure_not_held(self, sheet: dict) -> None:
+        """未解除召回拦住所有确定/可能命中（含无法追溯）的印张。"""
+        blocked = self.ledger.sheet_blocked(sheet)
+        if blocked:
+            raise ApiError(
+                409, "RECALL_HOLD",
+                f"印张 {sheet['id']} 被生效召回拦截，不得普通出货或补发",
+                blocked)
+
+    def _is_held(self, sheet: dict) -> bool:
+        return bool(self.ledger.sheet_blocked(sheet))
+
     def ship_fascicle(self, d: dict) -> dict:
         sub_id = str(_require(d, "subscription_id"))
         sheet_ids = list(_require(d, "sheet_ids"))
@@ -629,6 +666,7 @@ class BrailleService:
                 if not ok:
                     raise ApiError(422, "UNQUALIFIED_SHEET",
                                    f"印张 {s['id']} 不合格: {why}")
+                self._ensure_not_held(s)
                 self._ensure_production_finished(s)
             # 相邻配对核验（同册条件）
             by_order = sorted(sheets, key=lambda x: x["order_no"])
@@ -710,7 +748,8 @@ class BrailleService:
                                 and s["revision"] == corr["to_revision"]
                                 and s["paper_type_id"] == sub["paper_type_id"]):
                             ok, _, _ = self.is_qualified(s)
-                            if ok and s["id"] not in self._sheets_in_shipments():
+                            if ok and s["id"] not in self._sheets_in_shipments() \
+                                    and not self._is_held(s):
                                 candidate = s["id"]
                                 break
                     items.append({
@@ -785,6 +824,7 @@ class BrailleService:
             ok, _, why = self.is_qualified(s)
             if not ok:
                 raise ApiError(422, "UNQUALIFIED_SHEET", f"补件印张不合格: {why}")
+            self._ensure_not_held(s)
             self._ensure_production_finished(s)
 
             ship_id = str(d.get("idempotency_key") or new_id("ship"))
@@ -1432,3 +1472,100 @@ class BrailleService:
                 409, "PRODUCTION_NOT_FINISHED",
                 f"印张 {sheet['id']} 的生产单 {sheet['production_order_id']} "
                 "尚未两面完工，不能出货")
+
+    # ==================================================================
+    # 原纸批次追溯 / 召回域（委托 PaperLedger，统一 ApiError 与锁）
+    # ==================================================================
+    def create_paper_batch(self, d: dict) -> dict:
+        with self.store.lock:
+            try:
+                return self.ledger.create_batch(d)
+            except TraceError as e:
+                raise _trace(e)
+
+    def list_paper_batches(self) -> list[dict]:
+        with self.store.lock:
+            return self.ledger.list_batches()
+
+    def intake_paper_pack(self, d: dict) -> dict:
+        with self.store.lock:
+            try:
+                return self.ledger.intake_pack(d)
+            except TraceError as e:
+                raise _trace(e)
+
+    def list_paper_packs(self) -> list[dict]:
+        with self.store.lock:
+            return self.ledger.list_packs()
+
+    def get_paper_pack(self, pack_id: str) -> dict:
+        with self.store.lock:
+            try:
+                return self.ledger.pack_detail(pack_id)
+            except TraceError as e:
+                raise _trace(e)
+
+    def repack_paper(self, d: dict) -> dict:
+        with self.store.lock:
+            try:
+                return self.ledger.repack(d)
+            except TraceError as e:
+                raise _trace(e)
+
+    def list_paper_moves(self) -> list[dict]:
+        with self.store.lock:
+            return self.ledger.list_moves()
+
+    def list_paper_draws(self) -> list[dict]:
+        with self.store.lock:
+            return self.ledger.list_draws()
+
+    def add_paper_evidence(self, d: dict) -> dict:
+        with self.store.lock:
+            try:
+                return self.ledger.add_evidence(d)
+            except TraceError as e:
+                raise _trace(e)
+
+    def list_paper_evidence(self) -> list[dict]:
+        with self.store.lock:
+            return self.ledger.list_evidence()
+
+    def start_recall(self, d: dict) -> dict:
+        with self.store.lock:
+            try:
+                return self.ledger.start_recall(d)
+            except TraceError as e:
+                raise _trace(e)
+
+    def release_recall(self, rid: str, d: dict) -> dict:
+        with self.store.lock:
+            try:
+                return self.ledger.release_recall(rid, d)
+            except TraceError as e:
+                raise _trace(e)
+
+    def list_recalls(self) -> list[dict]:
+        with self.store.lock:
+            return self.ledger.list_recalls()
+
+    def recall_view(self, rid: str) -> dict:
+        with self.store.lock:
+            try:
+                return self.ledger.recall_view(rid)
+            except TraceError as e:
+                raise _trace(e)
+
+    def sheet_trace(self, sid: str) -> dict:
+        """印张的原纸来源与各生效召回命中（无来源记录列为 untraceable）。"""
+        with self.store.lock:
+            s = self.store.sheets.get(sid)
+            if s is None:
+                raise ApiError(404, "SHEET_NOT_FOUND", f"印张不存在: {sid}")
+            return {
+                "sheet_id": sid,
+                "paper_origin": s.get("paper_origin"),
+                "traceable": s.get("paper_origin") is not None,
+                "recall_hits": self.ledger.sheet_recall_hits(s),
+                "blocked": bool(self.ledger.sheet_blocked(s)),
+            }

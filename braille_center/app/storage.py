@@ -35,6 +35,23 @@ class Store:
         # 已经发出的补件占用：reservation_key -> shipment_id，防止重复占用
         self.reissue_taken: dict[str, str] = {}
 
+        # ---- 原纸批次追溯 / 召回域 ----
+        # 供货批次 id -> {id, paper_type_id, note, created_at}
+        self.paper_batches: dict[str, dict] = {}
+        # 纸包（含退役旧包）id -> pack 对象，张位 1..size 从取纸端起固定编号
+        self.paper_packs: dict[str, dict] = {}
+        # 换包记录（只追加）
+        self.paper_moves: list[dict] = []
+        # 换包序号
+        self.paper_next_move_seq: int = 0
+        # 领纸记录 draw_id -> draw；sheet_id -> draw_id 反查
+        self.paper_draws: dict[str, dict] = {}
+        self.paper_draws_by_sheet: dict[str, str] = {}
+        # 补录证据（只追加）：[{pack_id, position, batch_id, ...}]
+        self.paper_evidence: list[dict] = []
+        # 召回 id -> {id, batch_id, status: active/released, ...}
+        self.recalls: dict[str, dict] = {}
+
         # ---- 班次排产域 ----
         # 只能向前走的整数时钟（刻度）
         self.clock: int = 0
@@ -88,19 +105,35 @@ class Store:
             "assignments": self.assignments,
             "schedule_gen": self.schedule_gen,
             "schedule": self.schedule,
+            # 原纸批次追溯 / 召回域
+            "paper_batches": self.paper_batches,
+            "paper_packs": self.paper_packs,
+            "paper_moves": self.paper_moves,
+            "paper_next_move_seq": self.paper_next_move_seq,
+            "paper_draws": self.paper_draws,
+            "paper_draws_by_sheet": self.paper_draws_by_sheet,
+            "paper_evidence": self.paper_evidence,
+            "recalls": self.recalls,
         }
 
     def _load(self) -> None:
         with open(self.snapshot_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+            raw = f.read().strip()
+        if not raw:
+            return  # 空快照文件视为全新存储
+        data = json.loads(raw)
         defaults = {
             "clock": 0, "shift": None, "machines": {}, "jigs": {},
             "orders": {}, "assignments": {}, "schedule_gen": 0,
             "schedule": None,
+            # 原纸批次追溯 / 召回域（兼容旧快照）
+            "paper_batches": {}, "paper_packs": {}, "paper_moves": [],
+            "paper_next_move_seq": 0, "paper_draws": {},
+            "paper_draws_by_sheet": {}, "paper_evidence": [], "recalls": {},
         }
         for k, v in data.items():
             setattr(self, k, v)
-        # 兼容旧快照：补齐排产域字段
+        # 兼容旧快照：补齐缺失字段
         for k, v in defaults.items():
             if not hasattr(self, k):
                 setattr(self, k, v)

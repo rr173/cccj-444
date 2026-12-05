@@ -176,6 +176,49 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and action == "report":
                 return 200, svc.report_assignment(aid, body)
 
+        # ========== 原纸批次追溯 / 召回域 ==========
+        # 供货批次
+        if path == "/paper-batches":
+            if method == "POST":
+                return 201, svc.create_paper_batch(body)
+            return 200, {"batches": svc.list_paper_batches()}
+        # 纸包入库 / 查看
+        if path == "/paper-packs":
+            if method == "POST":
+                return 201, svc.intake_paper_pack(body)
+            return 200, {"packs": svc.list_paper_packs()}
+        if len(p) == 3 and p[1] == "paper-packs":
+            if method == "GET":
+                return 200, svc.get_paper_pack(p[2])
+        # 换包
+        if path == "/paper-repacks":
+            if method == "POST":
+                return 201, svc.repack_paper(body)
+            return 200, {"moves": svc.list_paper_moves()}
+        # 领纸记录
+        if path == "/paper-draws":
+            return 200, {"draws": svc.list_paper_draws()}
+        # 补录证据
+        if path == "/paper-evidence":
+            if method == "POST":
+                return 201, svc.add_paper_evidence(body)
+            return 200, {"evidence": svc.list_paper_evidence()}
+        # 召回
+        if path == "/recalls":
+            if method == "POST":
+                return 201, svc.start_recall(body)
+            return 200, {"recalls": svc.list_recalls()}
+        if len(p) == 4 and p[1] == "recalls" and p[3] == "release":
+            if method == "POST":
+                return 200, svc.release_recall(p[2], body)
+        if len(p) == 3 and p[1] == "recalls":
+            if method == "GET":
+                return 200, svc.recall_view(p[2])
+        # 印张追溯视图
+        if len(p) == 4 and p[1] == "sheets" and p[3] == "trace":
+            if method == "GET":
+                return 200, svc.sheet_trace(p[2])
+
         raise ApiError(404, "NOT_FOUND", f"无此接口: {method} {path}")
 
 

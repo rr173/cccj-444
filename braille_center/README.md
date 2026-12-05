@@ -15,8 +15,12 @@
 python3 -m app --host 127.0.0.1 --port 8080 [--snapshot ./state.json]
 python3 -I run_server.py --host 127.0.0.1 --port 8080 --snapshot ./state.json
 
-# 单元测试（30 个：13 寄送域 + 17 班次排产域）
+# 单元测试（共 49 个：寄送 13 + 班次排产 21 + 原纸追溯/召回 15）
 python3 -m unittest discover -s tests -v
+
+# 原纸批次召回端到端演示：两批纸混装分到库存/已发包裹，
+# 一条证据同时改判两处，矛盾证据被拒（真实 HTTP 调用）
+python3 -I demo/run_recall_demo.py
 
 # 寄送链路端到端演示：进程内起真实 HTTP 服务，复现同版换页与压印冲突
 python3 -I demo/run_demo.py
@@ -145,6 +149,66 @@ python3 -I demo/run_shop_demo.py
   emboss/scrap/出货等操作完全不变。
 - 时钟、班次、印机、夹具、生产单、领工身份、排程代次全部落入快照，重启后续用。
 
+## 原纸批次追溯 / 召回域（`app/traceability.py` + `service.py`）
+
+车间把不同供货批次的空白纸拆包合装、换包时可能不保留顺序。本域在不改变
+内容版次/压印合格判定的前提下，回答“某张在库纸或某个已寄出包裹是否属于
+不合格供货批次”，并在召回生效时强制拦截。
+
+### 1. 数据与操作模型
+
+- **供货批次**（`POST /paper-batches`）：`{id, paper_type_id}`。
+- **纸包入库**（`POST /paper-packs`）：登记供货批次、纸型、唯一包号、张数；
+  包内张位从**取纸端**起固定编号 `1..size`。
+- **换包**（`POST /paper-repacks`）：一次用尽输入包的**在库剩余**张，登记
+  新包与各包张数；要求纸型相同、张数守恒（`COUNT_MISMATCH` 拒绝），输入包
+  退役（`retired`）但原记录与张位仍可查。
+  - `ordered=true`：按提交的旧包次序、包内取纸方向拼接，再按新包次序与
+    取纸方向分装，保存确定的张位映射 `output_origins`；
+  - `ordered=false`（默认）：输入张可任意排列分进新包，每张只去一处，
+    具体去向由“可行去向记录”刻画（容量 1 的二部路由）。
+- **领纸**：录入印张 `POST /sheets` 时可带 `draw: {pack_id}`，从该包取纸端
+  领一张空白纸，纸型须相符；领纸后来源张位与纸型随印张编号固定
+  （`paper_origin`）。无 `draw` 的旧印张保持原接口行为，召回时列为
+  `untraceable`（无法追溯）。
+- **补录证据**（`POST /paper-evidence`）：可靠批号记录可证实某包某原始张位
+  （含已取走的纸、退役旧包位置）属于某批次。证据必须与全部已有记录**同时
+  成立**，矛盾时返回 `EVIDENCE_CONFLICT` 拒绝登记，同事实重复补录幂等。
+- **召回**（`POST /recalls`、`POST /recalls/{id}/release`）：值班员按供货
+  批次发起/解除；多起召回可同时生效，换包不会解除召回。
+
+### 2. 判定算法：单位容量流（`traceability._Dinic` + 节点分裂）
+
+把“入库叶张 → 换包路由 → 终端（在库张位/领纸印张）”建成单位容量 DAG，
+每个张位拆 `in -> out`（容量 1，正好表达每张纸只去一处）。按批次分别做
+单颜色最大流：
+
+- **确定命中 `definite`**：任意完整可行去向记录中该终端都属于召回批次
+  （最小命中数 ≥ 1）；
+- **可能命中 `possible`**：存在一份可行去向记录使其属于召回批次；
+- **排除 `excluded`**：没有任何可行去向记录能让该批次到达该终端。
+- 每个在库纸包 / 已出货包裹给出命中张数**上下界**：
+  上界 = 该批次能流进该组终端的最大量；下界 = 批次总量 − 能躲到组外的最大量。
+  每个界都由一份完整可行的流量分配达到，因此界是紧的。
+- 证据在颜色网络里把对应张位 `in->out` 对异色置 0、对本色加串联探针，
+  可行性校验要求每条证据探针都被占满——由此精确捕获“同张位两批次”、
+  “与入库批次矛盾”、“证据张数超过该批次实际纸量”等全局矛盾；证据对其
+  整条下游链的颜色钉死由流自然传播（一条证据可同时改判在库与已出货两处）。
+
+### 3. 召回拦截（与既有业务正交，版次/压印判定不变）
+
+未解除的召回拦住**所有确定或可能命中**的纸，无来源旧印张按谨慎原则
+（`untraceable`）一并拦截：
+
+- 被拦在库纸不得领纸（`POST /sheets` 带 `draw` 返回 `RECALL_HOLD`）；
+- 被拦印张不得普通出货（`/shipments/fascicle`）与纠正页补发
+  （`/shipments/reissue`）；
+- 待发队列 `/queue` 与补发依据 `/reissues` 的候选实时反映拦截结果；
+- 在库纸仍可换包以隔开确认无问题的纸，换包不解除召回；
+- `GET /recalls/{id}` 对仍可能命中的已出货包裹列出原收件人、涉及印张、
+  是否签收及命中上下界；补录证据后历史出货/签收保留，当前通知对象随证据变化。
+- 批次、纸包、换包、领纸、证据、召回全部落入 JSON 快照，重启后继续判断办理。
+
 ## 接口一览
 
 | 方法 | 路径 | 说明 |
@@ -180,6 +244,16 @@ python3 -I demo/run_shop_demo.py
 | GET | `/assignments` | 全部面作业身份（含已失效/已回报历史） |
 | POST | `/assignments/{id}/claim` | 工人按排定时刻领工，实际占用资源 |
 | POST | `/assignments/{id}/report` | 按领工身份回报完工（幂等/冲突拒绝） |
+| POST/GET | `/paper-batches` | 登记/查看供货批次 |
+| POST/GET | `/paper-packs` | 原纸纸包入库/查看（GET 列表） |
+| GET | `/paper-packs/{id}` | 纸包详情：各张位在库/证据/召回命中 |
+| POST/GET | `/paper-repacks` | 换包合装/分装（ordered 选填）/查看换包记录 |
+| GET | `/paper-draws` | 领纸记录（来源张位随印张固定） |
+| POST/GET | `/paper-evidence` | 补录/查看批号证据（矛盾拒绝） |
+| POST/GET | `/recalls` | 发起召回/查看召回 |
+| POST | `/recalls/{id}/release` | 解除召回 |
+| GET | `/recalls/{id}` | 召回全景：在库/印张判定、上下界、需联系包裹 |
+| GET | `/sheets/{id}/trace` | 印张原纸来源与各召回命中（无来源为 untraceable） |
 
 ## 请求示例
 
@@ -226,19 +300,52 @@ curl -s -X POST localhost:8080/assignments/1-O1-F/claim
 curl -s -X POST localhost:8080/assignments/1-O1-F/report   # 可带 {"offset":-1}
 ```
 
+### 原纸批次召回接口示例
+
+```bash
+# 供货批次与纸包入库（包内张位从取纸端起 1..n）
+curl -s localhost:8080/paper-batches -H 'Content-Type: application/json' \
+  -d '{"id":"B1","paper_type_id":"P1"}'
+curl -s localhost:8080/paper-packs -H 'Content-Type: application/json' \
+  -d '{"id":"K1","batch_id":"B1","size":20}'
+
+# 换包：有序传 "ordered":true；默认无序，张数守恒、纸型相同
+curl -s localhost:8080/paper-repacks -H 'Content-Type: application/json' -d '{
+  "inputs":["K1","K2"],
+  "outputs":[{"id":"M1","size":20},{"id":"M2","size":20}]}'
+
+# 录入印张时同时从 M1 取纸端领一张空白纸（来源张位随印张固定）
+curl -s localhost:8080/sheets -H 'Content-Type: application/json' -d '{
+  "id":"S1","content_id":"C1","page_order":1,"paper_type_id":"P1","order_no":1,
+  "front_dots":[[3,2]],"back_dots":[[2,4]],"draw":{"pack_id":"M1"}}'
+
+# 补录证据（矛盾时 409 EVIDENCE_CONFLICT）
+curl -s localhost:8080/paper-evidence -H 'Content-Type: application/json' \
+  -d '{"pack_id":"M2","position":1,"batch_id":"B2"}'
+
+# 发起/解除召回，查询判定、上下界与需联系的已出货包裹
+curl -s localhost:8080/recalls -H 'Content-Type: application/json' \
+  -d '{"id":"RC1","batch_id":"B1"}'
+curl -s localhost:8080/recalls/RC1
+curl -s -X POST localhost:8080/recalls/RC1/release -d '{}'
+```
+
 ## 目录结构
 
 ```
 app/
-  geometry.py    坐标变换、留白/越界/曼哈顿排斥、可行定位枚举（纯函数）
-  scheduling.py  班次排程纯算法：资源台账、可行链枚举、确定性 DFS 分支定界
-  storage.py     线程安全内存存储 + 可选 JSON 快照（含时钟/班次/领工身份）
-  service.py     业务服务（寄送状态机 + 车间排产/领工/报工状态机）
-  http_app.py    HTTP 路由与 JSON 协议
-run_server.py    python -I 隔离模式友好的服务启动器
-demo/run_demo.py      寄送链路端到端 HTTP 演示
-demo/run_shop_demo.py 车间排产端到端演示（含真实进程重启持久化验证）
-tests/test_core.py        寄送规则单元测试（13）
-tests/test_scheduling.py  班次排产/领工/报工单元测试（17）
+  geometry.py      坐标变换、留白/越界/曼哈顿排斥、可行定位枚举（纯函数）
+  scheduling.py    班次排程纯算法：资源台账、可行链枚举、确定性 DFS 分支定界
+  traceability.py  原纸批次追溯/召回：节点分裂单位容量流、证据可行性、命中上下界
+  storage.py       线程安全内存存储 + 可选 JSON 快照（含时钟/班次/领工/召回）
+  service.py       业务服务（寄送状态机 + 车间排产 + 原纸召回拦截）
+  http_app.py      HTTP 路由与 JSON 协议
+run_server.py      python -I 隔离模式友好的服务启动器
+demo/run_demo.py        寄送链路端到端 HTTP 演示
+demo/run_shop_demo.py   车间排产端到端演示（含真实进程重启持久化验证）
+demo/run_recall_demo.py 原纸批次召回端到端演示（混装/证据改判/矛盾拒绝/拦截）
+tests/test_core.py          寄送规则单元测试（13）
+tests/test_scheduling.py    班次排产/领工/报工单元测试（21）
+tests/test_traceability.py  原纸追溯/召回单元测试（15）
 samples/small_grid.json 小栅格样本数据
 ```
