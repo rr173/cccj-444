@@ -15,12 +15,16 @@
 python3 -m app --host 127.0.0.1 --port 8080 [--snapshot ./state.json]
 python3 -I run_server.py --host 127.0.0.1 --port 8080 --snapshot ./state.json
 
-# 单元测试（共 49 个：寄送 13 + 班次排产 21 + 原纸追溯/召回 15）
+# 单元测试（共 69 个：寄送 13 + 班次排产 21 + 原纸追溯/召回 15 + 预约兑现 20）
 python3 -m unittest discover -s tests -v
 
 # 原纸批次召回端到端演示：两批纸混装分到库存/已发包裹，
 # 一条证据同时改判两处，矛盾证据被拒（真实 HTTP 调用）
 python3 -I demo/run_recall_demo.py
+
+# 巡回阅览预约兑现端到端演示：3 点/9 本/4 笔外借/8 场预约，12 个刻度
+# 含“单场景都能排成、归还点未知时不能承诺”与揭晓后完整兑现、重启续办
+python3 -I demo/run_reservation_demo.py
 
 # 寄送链路端到端演示：进程内起真实 HTTP 服务，复现同版换页与压印冲突
 python3 -I demo/run_demo.py
@@ -209,6 +213,72 @@ python3 -I demo/run_shop_demo.py
   是否签收及命中上下界；补录证据后历史出货/签收保留，当前通知对象随证据变化。
 - 批次、纸包、换包、领纸、证据、召回全部落入 JSON 快照，重启后继续判断办理。
 
+## 巡回阅览预约兑现域（`app/fulfillment.py` + `reservation_service.py`）
+
+居民到巡回服务点预约阅览**同一种**盲文读本，实体读本在各点之间调运；
+馆外外借到期可在两个约定点之一归还，出车时归还点未知。本域让中心只
+承诺在**每一种尚可能发生的归还结果**下都能兑现的场次。
+
+### 1. 实物与外借模型
+
+- **服务点与路线**：有向调运路线耗时为正整数，Floyd 求点对最短耗时；
+  调运一经发出不可改点、提前到达或收回。
+- **实物读本**：普通寄件先签收，一件只能登记成一本（重复登记
+  `PARCEL_ALREADY_BOOK`），起始服务点取**原收件人标识**；原寄件与签收
+  记录继续可查。一本书同一时刻只能在一个点（idle/reading）或一段途中
+  （in_transit），馆外借出时为 loan，到期登记前不属于任何点库存。
+- **馆外借出**：必须使用本站空闲实物，登记未来归还刻度 due 与两个
+  **不同**备选还书点；时钟走到 due、值班员登记实际还到哪个点之前，
+  两个备选都仍可能。重复登记同笔归还幂等，冲突内容 `RETURN_CONFLICT`。
+- **阅览预约**：点 + 未来 `[start,end)` 半开区间，每场占同种书一本；
+  start 在本站领到实物（开席），end 在本站释放，占用期间不得调运/另借。
+
+### 2. 鲁棒可兑现性（核心算法 `fulfillment.robust_feasible`）
+
+接预约或新外借时，必须保证**每种归还结果组合**都能兑现全部已承诺场次：
+
+- 搜索在“信念状态”（一组尚未区分的归还场景）上递归；刻度开始先统一
+  应用入站到站与场次释放等确定性事件；
+- 遇到到期外借则按各外借的两个备选点枚举归还组合并**分叉**——揭晓之后
+  允许区别处理；没有分叉时，本刻度的开席绑定与调运必须是一组所有场景
+  **共用**的动作（信息约束），存在一组成立即可；
+- 调运只枚举“按最短耗时可达且能赶上某场”的有用候选，同点同种空闲书
+  做等价折叠；三态记忆化 + 信息约束必要条件剪枝，题设规模毫秒级完成，
+  结果完全确定可复现。
+- `POST /rc/scenario-check` 给出**单场景**判定（归还点视为事先已知），
+  与鲁棒判定对照，可直接解释“每个结果单独都能排成、合起来却不能承诺”。
+
+### 3. 整数时钟与刻度纪律（逐格推进，一次走一格）
+
+每刻度严格按序处理：**入站调运 → 到点场次释放 → 登记本刻度到期归还 →
+（齐全后）新预约/新外借/查询或提交安排 → 整组落定进入下一刻度**。
+
+- 到期归还未登记齐全时，新业务与安排查询/落定一律 `PENDING_RETURNS`；
+- `GET /rc/plan` 返回一组本刻度可落定且未来仍鲁棒可行的安排，值班员
+  可直接提交，也可提交其他安排；
+- `POST /rc/tick/settle` 校验“本刻度全部开席成立、无实物冲突、未来仍
+  鲁棒可行”，全部通过才落定并推进时钟，否则状态原样维持；
+- 重送已落定刻度的操作（同幂等键）回放首次记录、不重复产生实绩，
+  冲突内容拒绝；全部状态落 JSON 快照，重启后接着办。
+
+### 4. 接口一览（预约域，前缀 `/rc`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST/GET | `/rc/points` | 登记/查看服务点 |
+| POST/GET | `/rc/routes` | 登记/查看有向调运路线（正整数耗时） |
+| POST/GET | `/rc/parcels` | 登记/查看普通寄件（原收件人=起始点标识） |
+| POST | `/rc/parcels/sign` | 寄件签收（重复签收幂等） |
+| POST/GET | `/rc/books` | 已签收寄件登记实物读本（一件一本）/查看在手状态 |
+| POST/GET | `/rc/loans` | 馆外借出（due + 两个不同备选点，鲁棒校验）/查看 |
+| POST | `/rc/returns` | 到期登记实际归还点（幂等/冲突拒绝） |
+| POST/GET | `/rc/appointments` | 阅览预约（鲁棒可承诺才接办）/查看兑现情况 |
+| POST | `/rc/scenario-check` | 单场景可兑现对照（无信息约束） |
+| GET | `/rc/clock` | 整数时钟、到期未登记归还、已落定刻度 |
+| GET | `/rc/plan` | 查询一组能保住承诺的本刻度调运与开席安排 |
+| POST | `/rc/tick/settle` | 落定整组安排并逐格推进时钟 |
+| GET | `/rc/state` | 全景：时钟/点/路线/读本/外借/预约/在途与占用 |
+
 ## 接口一览
 
 | 方法 | 路径 | 说明 |
@@ -269,8 +339,43 @@ curl -s localhost:8080/sheets/S1/emboss -H 'Content-Type: application/json' -d '
 ```
 
 小栅格样本（含同版换页 rev1/rev2 点集与无解冲突点集）见 `samples/small_grid.json`；
-完整可执行剧本见 `demo/run_demo.py`（寄送链路）与 `demo/run_shop_demo.py`
-（车间排产，含进程重启）。
+完整可执行剧本见 `demo/run_demo.py`（寄送链路）、`demo/run_shop_demo.py`
+（车间排产，含进程重启）与 `demo/run_reservation_demo.py`（巡回阅览预约）。
+
+### 巡回阅览预约接口示例
+
+```bash
+# 服务点与有向调运路线（耗时为正整数）
+curl -s localhost:8080/rc/points -H 'Content-Type: application/json' -d '{"id":"A"}'
+curl -s localhost:8080/rc/routes -H 'Content-Type: application/json' \
+  -d '{"from":"A","to":"B","duration":2}'
+
+# 普通寄件签收 -> 一件登记一本（起始点取原收件人标识）
+curl -s localhost:8080/rc/parcels -H 'Content-Type: application/json' \
+  -d '{"id":"PK1","recipient":"A","kind":"K"}'
+curl -s -X POST localhost:8080/rc/parcels/sign \
+  -H 'Content-Type: application/json' -d '{"parcel_id":"PK1"}'
+curl -s localhost:8080/rc/books -H 'Content-Type: application/json' \
+  -d '{"id":"BK1","parcel_id":"PK1"}'
+
+# 馆外借出：未来归还刻度 + 两个不同备选还书点（鲁棒校验，否则 NOT_ROBUST）
+curl -s localhost:8080/rc/loans -H 'Content-Type: application/json' -d '{
+  "book_id":"BK1","due":3,"return_options":["A","B"]}'
+
+# 阅览预约：只承诺每种归还结果下都能兑现的场次
+curl -s localhost:8080/rc/appointments -H 'Content-Type: application/json' -d '{
+  "point":"A","kind":"K","start":4,"end":5}'
+# 单场景对照（归还点视为事先已知），用于解释鲁棒拒绝
+curl -s localhost:8080/rc/scenario-check -H 'Content-Type: application/json' \
+  -d '{"outcomes":{"LN0001":"A"}}'
+
+# 时钟走到 due：先登记到期归还，再查询/落定本刻度安排
+curl -s localhost:8080/rc/returns -H 'Content-Type: application/json' \
+  -d '{"loan_id":"LN0001","return_point":"A"}'
+curl -s localhost:8080/rc/plan
+curl -s -X POST localhost:8080/rc/tick/settle \
+  -H 'Content-Type: application/json' -d '{"openings":[],"dispatches":[]}'
+```
 
 ### 车间排产接口示例
 
@@ -337,15 +442,19 @@ app/
   geometry.py      坐标变换、留白/越界/曼哈顿排斥、可行定位枚举（纯函数）
   scheduling.py    班次排程纯算法：资源台账、可行链枚举、确定性 DFS 分支定界
   traceability.py  原纸批次追溯/召回：节点分裂单位容量流、证据可行性、命中上下界
-  storage.py       线程安全内存存储 + 可选 JSON 快照（含时钟/班次/领工/召回）
+  fulfillment.py   巡回预约鲁棒兑现：信念状态搜索、信息分叉、共用动作枚举、剪枝
+  reservation_service.py 预约域状态机：寄件/外借/归还/预约/逐格时钟落定/幂等
+  storage.py       线程安全内存存储 + 可选 JSON 快照（含时钟/班次/领工/召回/预约）
   service.py       业务服务（寄送状态机 + 车间排产 + 原纸召回拦截）
   http_app.py      HTTP 路由与 JSON 协议
 run_server.py      python -I 隔离模式友好的服务启动器
 demo/run_demo.py        寄送链路端到端 HTTP 演示
 demo/run_shop_demo.py   车间排产端到端演示（含真实进程重启持久化验证）
 demo/run_recall_demo.py 原纸批次召回端到端演示（混装/证据改判/矛盾拒绝/拦截）
+demo/run_reservation_demo.py 巡回阅览预约端到端演示（鲁棒承诺/揭晓兑现/重启续办）
 tests/test_core.py          寄送规则单元测试（13）
 tests/test_scheduling.py    班次排产/领工/报工单元测试（21）
 tests/test_traceability.py  原纸追溯/召回单元测试（15）
+tests/test_fulfillment.py   巡回预约兑现/时钟纪律/幂等/并发/快照单元测试（20）
 samples/small_grid.json 小栅格样本数据
 ```

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .reservation_service import RcError, ReservationService
 from .service import ApiError, BrailleService
 from .storage import Store
 
@@ -52,15 +53,18 @@ class Handler(BaseHTTPRequestHandler):
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
             svc: BrailleService = self.server.service  # type: ignore
             body = self._body() if method in ("POST", "PUT") else {}
-            status, payload = self._route(method, path, body, svc)
+            status, payload = self._route(
+                method, path, body, svc, self.server)  # type: ignore
             self._send(status, payload)
         except ApiError as e:
+            self._send(e.status, e.to_dict())
+        except RcError as e:
             self._send(e.status, e.to_dict())
         except Exception as e:  # 兜底，避免线程内崩溃无响应
             self._send(500, {"error": {"code": "INTERNAL", "message": str(e)}})
 
     @staticmethod
-    def _route(method, path, body, svc: BrailleService):
+    def _route(method, path, body, svc: BrailleService, server):
         p = path.split("/")
         # /health
         if method == "GET" and path == "/health":
@@ -219,6 +223,56 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET":
                 return 200, svc.sheet_trace(p[2])
 
+        # ========== 巡回阅览预约域 ==========
+        rc: ReservationService = server.rc_service  # type: ignore
+        # 服务点 / 调运路线
+        if path == "/rc/points":
+            if method == "POST":
+                return 201, rc.create_point(body)
+            return 200, rc.list_points()
+        if path == "/rc/routes":
+            if method == "POST":
+                return 201, rc.add_route(body)
+            return 200, rc.list_routes()
+        # 寄件 / 签收 / 读本登记
+        if path == "/rc/parcels":
+            if method == "POST":
+                return 201, rc.register_parcel(body)
+            return 200, rc.list_parcels()
+        if len(p) == 4 and p[1] == "rc" and p[2] == "parcels" and p[3] == "sign":
+            if method == "POST":
+                pid = body.get("parcel_id")
+                if pid is None:
+                    raise ApiError(400, "MISSING_FIELD", "缺少必填字段: parcel_id")
+                return 200, rc.sign_parcel(str(pid))
+        if path == "/rc/books":
+            if method == "POST":
+                return 201, rc.register_book(body)
+            return 200, rc.books_view()
+        # 馆外借出 / 归还
+        if path == "/rc/loans":
+            if method == "POST":
+                return 201, rc.create_loan(body)
+            return 200, rc.loans_view()
+        if method == "POST" and path == "/rc/returns":
+            return 200, rc.register_return(body)
+        # 阅览预约与单场景对照
+        if path == "/rc/appointments":
+            if method == "POST":
+                return 201, rc.create_appointment(body)
+            return 200, rc.appointment_view()
+        if method == "POST" and path == "/rc/scenario-check":
+            return 200, rc.scenario_check(body)
+        # 整数时钟 / 安排建议 / 落定推进 / 全景
+        if method == "GET" and path == "/rc/clock":
+            return 200, rc.clock_view()
+        if method == "GET" and path == "/rc/plan":
+            return 200, rc.suggest()
+        if method == "POST" and path == "/rc/tick/settle":
+            return 200, rc.settle_tick(body)
+        if method == "GET" and path == "/rc/state":
+            return 200, rc.full_state()
+
         raise ApiError(404, "NOT_FOUND", f"无此接口: {method} {path}")
 
 
@@ -227,6 +281,7 @@ def build_server(host: str = "127.0.0.1", port: int = 8080,
     store = Store(snapshot_path)
     server = ThreadingHTTPServer((host, port), Handler)
     server.service = BrailleService(store)  # type: ignore[attr-defined]
+    server.rc_service = ReservationService(store)  # type: ignore[attr-defined]
     return server
 
 

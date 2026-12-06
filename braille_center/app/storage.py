@@ -52,6 +52,29 @@ class Store:
         # 召回 id -> {id, batch_id, status: active/released, ...}
         self.recalls: dict[str, dict] = {}
 
+        # ---- 巡回阅览预约域 ----
+        # 可控整数时钟（与班次域时钟独立；逐格推进，只能向前）
+        self.rc_clock: int = 0
+        # 服务点 id -> {"id"}；有向调运路线 (from,to) -> 正整数耗时
+        self.rc_points: dict[str, dict] = {}
+        self.rc_routes: dict[tuple[str, str], int] = {}
+        # 实物读本 id -> 登记对象（含 kind、寄件来源、当前状态）
+        self.rc_books: dict[str, dict] = {}
+        # 普通寄件（已签收才能登记成读本，原寄件记录与签收继续可查）
+        self.rc_parcels: dict[str, dict] = {}
+        # 馆外借出 id -> 借出对象（due、两个备选点、实际归还点）
+        self.rc_loans: dict[str, dict] = {}
+        # 阅览预约 id -> 预约对象（点、[start,end)、绑定书、状态）
+        self.rc_appointments: dict[str, dict] = {}
+        # 已落定刻度记录（只追加）：tick -> 落定的安排，重送不产生实绩
+        self.rc_settled_ticks: dict[int, dict] = {}
+        # 归还登记幂等：loan_id -> 首次登记内容（重复登记冲突拒绝）
+        self.rc_returns: dict[str, dict] = {}
+        # 通用幂等键：idempotency_key -> (路径, 响应指纹)
+        self.rc_idem: dict[str, list] = {}
+        # 自增序号
+        self.rc_seq: int = 0
+
         # ---- 班次排产域 ----
         # 只能向前走的整数时钟（刻度）
         self.clock: int = 0
@@ -114,6 +137,18 @@ class Store:
             "paper_draws_by_sheet": self.paper_draws_by_sheet,
             "paper_evidence": self.paper_evidence,
             "recalls": self.recalls,
+            # 巡回阅览预约域（路线键元组在 JSON 中编码为 "from\\0to"）
+            "rc_clock": self.rc_clock,
+            "rc_points": self.rc_points,
+            "rc_routes": {f"{u}\x00{v}": w for (u, v), w in self.rc_routes.items()},
+            "rc_books": self.rc_books,
+            "rc_parcels": self.rc_parcels,
+            "rc_loans": self.rc_loans,
+            "rc_appointments": self.rc_appointments,
+            "rc_settled_ticks": self.rc_settled_ticks,
+            "rc_returns": self.rc_returns,
+            "rc_idem": self.rc_idem,
+            "rc_seq": self.rc_seq,
         }
 
     def _load(self) -> None:
@@ -130,6 +165,11 @@ class Store:
             "paper_batches": {}, "paper_packs": {}, "paper_moves": [],
             "paper_next_move_seq": 0, "paper_draws": {},
             "paper_draws_by_sheet": {}, "paper_evidence": [], "recalls": {},
+            # 巡回阅览预约域（兼容旧快照）
+            "rc_clock": 0, "rc_points": {}, "rc_routes": {},
+            "rc_books": {}, "rc_parcels": {}, "rc_loans": {},
+            "rc_appointments": {}, "rc_settled_ticks": {},
+            "rc_returns": {}, "rc_idem": {}, "rc_seq": 0,
         }
         for k, v in data.items():
             setattr(self, k, v)
@@ -137,6 +177,17 @@ class Store:
         for k, v in defaults.items():
             if not hasattr(self, k):
                 setattr(self, k, v)
+        # 路线键从 JSON 字符串还原为元组
+        if self.rc_routes and isinstance(next(iter(self.rc_routes)), str):
+            self.rc_routes = {
+                tuple(k.split("\x00", 1)): w  # type: ignore[arg-type]
+                for k, w in self.rc_routes.items()
+            }
+        # JSON 对象的整数键（已落定刻度）还原为 int
+        if self.rc_settled_ticks:
+            self.rc_settled_ticks = {
+                int(k): v for k, v in self.rc_settled_ticks.items()
+            }
 
     def save(self) -> None:
         if not self.snapshot_path:
